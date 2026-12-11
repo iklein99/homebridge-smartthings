@@ -71,7 +71,7 @@ export class IKHomeBridgeHomebridgePlatform implements DynamicPlatformPlugin {
     this.matterBridge = new SmartThingsMatter(api, log);
     this.axInstance = axios.create({
       baseURL: config.BaseURL,
-      headers: { 'Authorization': 'Bearer: ' + config.AccessToken },
+      headers: { 'Authorization': `Bearer ${config.AccessToken}` },
       timeout: 5000,
     });
     this.log.debug('Finished initializing platform:', this.config.name);

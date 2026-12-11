@@ -5,13 +5,30 @@
 
 </p>
 
-[![verified-by-homebridge](https://badgen.net/badge/homebridge/verified/purple)](https://github.com/homebridge/homebridge/wiki/Verified-Plugins)
+# SmartThings Local for Homebridge
 
-# Smartthings Homebridge Plugin 
+Connect SmartThings devices to Apple Home through Homebridge. The plugin can read state, send commands and receive events through a compatible local SmartThings hub. On Homebridge 2.1 or later it can also publish supported devices to Google Home over Matter.
 
-This is a smartthings plugin for Homebridge.  This requires no access to the legacy smartthings app, and doesn't
-require a lot of work to install.  It will discover devices automatically as well as unregister devices that are removed
-from your smarttthings network.  This is currently under development.
+## Install the beta
+
+```sh
+npm install -g homebridge-smartthings-local@beta
+```
+
+Open the plugin settings in Homebridge UI and add a SmartThings API access token. Start with [cloud configuration](#how-to-configure), then enable [local hub access](#local-hub-reads) and [Matter](#publish-devices-to-google-home-with-matter) as needed.
+
+### Upgrade from `homebridge-smartthings-veon`
+
+Back up Homebridge, then remove the old package before enabling the beta. Restore your existing platform settings with `"platform": "HomeBridgeSmartThings"` if the UI removed the settings when uninstalling. Replace any explicit `homebridge-smartthings-veon` entries in the Homebridge `plugins` list or in a qualified platform name with `homebridge-smartthings-local`. Keep the existing child bridge username and storage if you want to retain the bridge's pairing.
+
+## Beta changes
+
+- Discover new local devices and add them to Apple Home and Matter without restarting Homebridge.
+- Update Matter device availability from local SmartThings health events and reconcile it after reconnecting.
+- Forward supported Matter color and brightness transitions to lights while preserving the distinction between changing a level and turning a light on.
+- Refresh cached device profiles on demand after changing a SmartThings Edge driver.
+
+This project is a fork of [iklein99/homebridge-smartthings](https://github.com/iklein99/homebridge-smartthings). The upstream release history follows.
 
 ## Fixed in version 1.5.20
 * Fixed discovery of devices issue where some fans were set up as lights
@@ -220,18 +237,14 @@ Garage Door Opener, Locks and Window Shades that support the WindowShadeLevel co
 
 ## How to configure
 
-You will need to create a Smartthings personal access token.  You can do that here: https://account.smartthings.com/tokens.  Create a
-new token and make sure it has all of the device permissions, and if you want to use the Ignore Locations feature, you must include the List Locations (r:locations) permission.  Save your token and add it to the configuration.
-<br>
-This section should be added to the platforms array in your config.json file, but you can now edit using the config UI:
+For a first test, [create a SmartThings personal access token](https://account.smartthings.com/tokens) with read and execute permissions for devices. Add List Locations (`r:locations`) if you filter by location. Newly created personal access tokens expire after 24 hours. Replace the cloud token in Homebridge when it expires. The plugin's local hub renewal does not refresh the cloud token. See [SmartThings authorization and permissions](https://developer.smartthings.com/docs/getting-started/authorization-and-permissions).
+
+Configure the plugin in Homebridge UI, or add this entry to `platforms` in `config.json`.
 <pre>
         {
-            "name": "Smartthings Plugin",
+            "name": "SmartThings Local",
             "AccessToken": "INSERT YOUR PERSONAL ACCESS TOKEN HERE",
             "BaseURL": "https://api.smartthings.com/v1",
-            "LocalHubTokenFile": "/path/on/homebridge/hub-local-token.json",
-            "LocalHubAutoRenew": true,
-            "LocalHubEvents": true,
             "platform": "HomeBridgeSmartThings",
             "IgnoreLocations": [
                  "My location 1",
@@ -250,6 +263,8 @@ You need to restart Homebridge when you make changes to this file.
 ### Local hub reads
 
 `LocalHubTokenFile` is optional. Set it to the absolute path of a hub credentials JSON file on the machine running Homebridge. The file must be readable by the Homebridge process and contain the hub ID, host, access token and trusted certificate, using the keys `hubId`, `hubHost`, `access_token`, and `public_certificate`. Keep the file private; the hub token is a credential. The existing cloud `AccessToken` is still required and cannot be used as the hub token.
+
+The beta expects an existing local hub token file. First-time Samsung Account sign-in and local hub credential provisioning require separate setup. Enable `LocalHubEvents` once local access is working. Enable `LocalHubAutoRenew` only when the Samsung Account credential file described below is in place.
 
 With local reads enabled, the plugin combines the hub's local device ID list with device metadata cached in Homebridge storage. It requests the cloud catalog when cached metadata is unavailable or a discovered local ID is missing from the cache. If the cloud is unavailable, cached metadata and restored Homebridge accessories can still be used. Device status and health are requested from the hub when available, with cloud fallback. Commands for devices reported by the hub are sent once to its local API. If a local command fails or its outcome is uncertain, the plugin reports the failure without retrying the command in the cloud. Devices not reported by the hub may still require the cloud API for commands and state. Devices are not automatically removed solely because they are missing from a local or cached list; configured exclusions still apply.
 

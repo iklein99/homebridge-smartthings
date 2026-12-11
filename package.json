@@ -1,16 +1,21 @@
 {
   "private": false,
-  "displayName": "SmartThings Plugin",
-  "name": "homebridge-smartthings-veon",
-  "version": "25.6.97-local.27",
-  "description": "Connects SmartThings devices to Homebridge.  Automatically discovers devices.",
+  "displayName": "SmartThings Local",
+  "name": "homebridge-smartthings-local",
+  "version": "1.0.0-beta.1",
+  "description": "Connects SmartThings devices to Homebridge with optional local hub access and Matter support.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/veon/homebridge-smartthings.git"
+    "url": "https://github.com/veonua/homebridge-smartthings.git"
   },
   "bugs": {
-    "url": "https://github.com/veon/homebridge-smartthings/issues"
+    "url": "https://github.com/veonua/homebridge-smartthings/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public",
+    "tag": "beta"
   },
   "engines": {
     "homebridge": "^1.6.0 || ^2.0.0-beta.0",

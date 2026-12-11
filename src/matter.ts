@@ -661,7 +661,8 @@ export class SmartThingsMatter {
   }
 
   private uuid(deviceId: string, componentId: string, kind: string): string {
-    return this.api.hap.uuid.generate(JSON.stringify([PLUGIN_NAME, 'matter', deviceId, componentId, kind]));
+    // Keep endpoint UUIDs stable across npm package renames.
+    return this.api.hap.uuid.generate(JSON.stringify(['homebridge-smartthings-veon', 'matter', deviceId, componentId, kind]));
   }
 
   sync(device: MultiServiceAccessory, componentId?: string, capability?: string, available = device.isOnline()): void {

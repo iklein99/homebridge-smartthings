@@ -52,7 +52,7 @@ function fixture() {
       'airQuality', 'pm25ConcentrationMeasurement', 'bridgedDeviceBasicInformation',
     ].map(name => [name, name])),
     async registerPlatformAccessories(plugin, platform, list) {
-      assert.equal(plugin, 'homebridge-smartthings-veon');
+      assert.equal(plugin, 'homebridge-smartthings-local');
       assert.equal(platform, 'HomeBridgeSmartThings');
       for (const accessory of list) {
         registered.set(accessory.UUID, { accessory, state: { ...structuredClone(accessory.clusters), bridgedDeviceBasicInformation: { reachable: true } } });
@@ -93,6 +93,7 @@ test('a newly discovered device is added without replacing existing Matter endpo
   const second = f.addDevice('new', 'New', 'main', ['Light'], { switch: { switch: value('off') } });
   await f.bridge.start(f.matter, [first]);
   const firstUuid = [...f.registered.keys()][0];
+  assert.equal(firstUuid, f.api.hap.uuid.generate(JSON.stringify(['homebridge-smartthings-veon', 'matter', 'existing', 'main', 'power'])));
   await f.bridge.addDevices([second]);
   assert.equal(f.registered.size, 2);
   assert.ok(f.registered.has(firstUuid));
