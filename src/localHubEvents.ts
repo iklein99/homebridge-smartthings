@@ -97,15 +97,32 @@ export interface LocalDeviceEvent {
   };
   [key: string]: unknown;
 }
+export interface LocalDeviceHealthEvent {
+  eventTime: number;
+  eventType: 'DEVICE_HEALTH_EVENT';
+  deviceHealthEvent: {
+    deviceId: string; locationId: string; status: 'ONLINE' | 'OFFLINE'; eventId?: string; [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+export interface LocalDeviceJoinEvent {
+  eventTime: number;
+  eventType: 'DEVICE_JOIN_EVENT';
+  deviceJoinEvent: { deviceId: string; locationId: string; eventId?: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
 export interface LocalHubEventsOptions {
   tokenFile: string;
   subscriptionFile: string;
   locationIds: string[];
   onConnected: () => void;
-  onDisconnected: () => void;
+  onDisconnected: (expected: boolean) => void;
   onDeviceEvent: (event: LocalDeviceEvent) => void;
+  onDeviceHealthEvent?: (event: LocalDeviceHealthEvent) => void;
+  onDeviceJoinEvent?: (event: LocalDeviceJoinEvent) => void;
   onError: (code: string) => void;
   onInfo?: (message: string) => void;
+  onDebug?: (message: string) => void;
 }
 
 type Message = { event: string; data: string; id?: string };
@@ -186,6 +203,28 @@ function validateEvent(message: Message, locations: string[]): LocalDeviceEvent 
     return;
   }
   return data as LocalDeviceEvent;
+}
+
+function validateLifecycleEvent(message: Message, locations: string[]): LocalDeviceHealthEvent | LocalDeviceJoinEvent | undefined {
+  const health = message.event === 'DEVICE_HEALTH_EVENT';
+  if (!health && message.event !== 'DEVICE_JOIN_EVENT') {
+    return;
+  }
+  let data: any;
+  try {
+    data = JSON.parse(message.data);
+  } catch {
+    return;
+  }
+  const event = health ? data?.deviceHealthEvent : data?.deviceJoinEvent;
+  if (data?.eventType !== message.event || typeof data.eventTime !== 'number' || !Number.isFinite(data.eventTime) ||
+    Math.abs(data.eventTime) > 8640000000000000 || !event || typeof event !== 'object' || Array.isArray(event) ||
+    typeof event.deviceId !== 'string' || !event.deviceId || typeof event.locationId !== 'string' ||
+    !locations.includes(event.locationId) || (event.eventId !== undefined && typeof event.eventId !== 'string') ||
+    (health && event.status !== 'ONLINE' && event.status !== 'OFFLINE')) {
+    return;
+  }
+  return data as LocalDeviceHealthEvent | LocalDeviceJoinEvent;
 }
 
 async function readPrivate(file: string): Promise<any> {
@@ -773,7 +812,7 @@ export class LocalHubEvents {
         }
         if (previous) {
           try {
-            this.options.onInfo?.(proactive ? 'Replacing the local event subscription before its observed expiry.' :
+            this.options.onDebug?.(proactive ? 'Replacing the local event subscription before its observed expiry.' :
               `Saved local event subscription is unavailable (hub HTTP ${previousStatus}); creating a replacement.`);
           } catch { /* Ignore callback failures. */ }
         }
@@ -849,8 +888,8 @@ export class LocalHubEvents {
         if (previous) {
           this.replacements++;
           try {
-            this.options.onInfo?.(`Replacement subscription created (hub HTTP ${previousStatus}); ` +
-              `successful replacements since plugin start: ${this.replacements}.`);
+            const reason = previousStatus === 200 ? 'before expiry' : `after hub HTTP ${previousStatus}`;
+            this.options.onInfo?.(`Subscription replaced ${reason} (replacement ${this.replacements} since startup).`);
           } catch { /* Ignore callback failures. */ }
         }
         return registration;
@@ -899,7 +938,7 @@ export class LocalHubEvents {
         clearInterval(interval);
         if (connected) {
           try {
-            this.options.onDisconnected();
+            this.options.onDisconnected(this.reconnectRequested);
           } catch { /* Ignore callback failures. */ }
         }
         if (error) {
@@ -929,12 +968,17 @@ export class LocalHubEvents {
       interval.unref();
       const parser = new SseParser(message => {
         const event = validateEvent(message, this.locations);
-        if (event) {
-          try {
+        const lifecycle = event ? undefined : validateLifecycleEvent(message, this.locations);
+        try {
+          if (event) {
             this.options.onDeviceEvent(event);
-          } catch {
-            this.report('EventCallbackFailed');
+          } else if (lifecycle?.eventType === 'DEVICE_HEALTH_EVENT') {
+            this.options.onDeviceHealthEvent?.(lifecycle);
+          } else if (lifecycle?.eventType === 'DEVICE_JOIN_EVENT') {
+            this.options.onDeviceJoinEvent?.(lifecycle);
           }
+        } catch {
+          this.report('EventCallbackFailed');
         }
       });
       req.on('response', h => {

@@ -16,19 +16,41 @@ class LevelControl extends Behavior {
     if (withOnOff) this.agent.get(OnOff).state.onOff = level > this.minLevel;
   }
 }
+class ColorControl extends Behavior {
+  static id = 'colorControl';
+  static with(...features) {
+    return class extends this { static features = features; };
+  }
+  moveToColorTemperatureLogic(mireds) { this.state.colorTemperatureMireds = mireds; }
+  moveToHueLogic(hue) { this.state.currentHue = hue; }
+  moveToSaturationLogic(saturation) { this.state.currentSaturation = saturation; }
+  moveToColorLogic(x, y) { this.state.currentX = x; this.state.currentY = y; }
+  stopMoveStepLogic() { this.stopped = true; }
+}
 
 function fixture() {
   const registered = new Map(), updates = [], commands = [], removed = [], messages = [];
   const deviceTypes = Object.fromEntries(['OnOffLight', 'DimmableLight', 'ExtendedColorLight', 'ColorTemperatureLight', 'OnOffOutlet',
-    'DimmableOutlet', 'MotionSensor', 'ContactSensor', 'TemperatureSensor', 'HumiditySensor', 'LightSensor', 'LeakSensor'].map(name => [name, {
+    'DimmableOutlet', 'MotionSensor', 'ContactSensor', 'TemperatureSensor', 'HumiditySensor', 'LightSensor',
+    'LeakSensor', 'AirQualitySensor'].map(name => [name, {
     name,
-    behaviors: { levelControl: LevelControl, onOff: OnOff },
+    behaviors: { levelControl: LevelControl, colorControl: ColorControl, onOff: OnOff },
     with(...behaviors) {
       return { ...this, behaviors: { ...this.behaviors, ...Object.fromEntries(behaviors.map(b => [b.id, b])) } };
     },
   }]));
+  const numericMeasurement = id => ({ with: feature => ({ id, feature }) });
+  deviceTypes.AirQualitySensor.requirements = { server: { optional: {
+    CarbonDioxideConcentrationMeasurement: numericMeasurement('carbonDioxideConcentrationMeasurement'),
+    Pm25ConcentrationMeasurement: numericMeasurement('pm25ConcentrationMeasurement'),
+  } } };
   const matter = {
     deviceTypes,
+    clusterNames: Object.fromEntries([
+      'onOff', 'levelControl', 'colorControl', 'electricalPowerMeasurement', 'electricalEnergyMeasurement',
+      'occupancySensing', 'booleanState', 'temperatureMeasurement', 'relativeHumidityMeasurement', 'illuminanceMeasurement',
+      'airQuality', 'pm25ConcentrationMeasurement', 'bridgedDeviceBasicInformation',
+    ].map(name => [name, name])),
     async registerPlatformAccessories(plugin, platform, list) {
       assert.equal(plugin, 'homebridge-smartthings-veon');
       assert.equal(platform, 'HomeBridgeSmartThings');
@@ -53,6 +75,7 @@ function fixture() {
   const bridge = new SmartThingsMatter(api, log);
   const addDevice = (id, name, componentId, categories, status, capabilities = Object.keys(status)) => {
     const device = { id, name, isOnline: () => true, components: [{ componentId, capabilities, status }],
+      ensureOnline: async () => true, refreshStatus: async () => true,
       sendCommands: async (items, _component, _localOnly, beforeSend) => {
         if (beforeSend && !beforeSend()) return false;
         commands.push(...items.map(c => ({ ...c }))); return true;
@@ -63,6 +86,47 @@ function fixture() {
   return { bridge, api, log, matter, registered, updates, commands, removed, messages, addDevice, byType };
 }
 const value = (value, unit) => ({ value, unit });
+
+test('a newly discovered device is added without replacing existing Matter endpoints', async () => {
+  const f = fixture();
+  const first = f.addDevice('existing', 'Existing', 'main', ['Light'], { switch: { switch: value('on') } });
+  const second = f.addDevice('new', 'New', 'main', ['Light'], { switch: { switch: value('off') } });
+  await f.bridge.start(f.matter, [first]);
+  const firstUuid = [...f.registered.keys()][0];
+  await f.bridge.addDevices([second]);
+  assert.equal(f.registered.size, 2);
+  assert.ok(f.registered.has(firstUuid));
+  assert.deepEqual(f.removed, []);
+  await f.bridge.addDevices([second]);
+  assert.equal(f.registered.size, 2, 'repeated discovery must not register an endpoint twice');
+  assert.deepEqual(f.removed, []);
+});
+
+test('Matter reachable updates remain ordered when health changes during a pending write', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], { switch: { switch: value('on') } });
+  let online = true, releaseOffline;
+  lamp.device.isOnline = () => online;
+  await f.bridge.start(f.matter, [lamp]);
+  await tick();
+  const entry = f.byType('OnOffLight');
+  const writes = [];
+  f.matter.updateAccessoryState = async (_uuid, cluster, state) => {
+    if (cluster !== 'bridgedDeviceBasicInformation') return;
+    writes.push(state.reachable);
+    if (!state.reachable) await new Promise(resolve => { releaseOffline = resolve; });
+    Object.assign(entry.state[cluster], state);
+  };
+  online = false;
+  f.bridge.sync(lamp.device);
+  online = true;
+  f.bridge.sync(lamp.device);
+  assert.deepEqual(writes, [false]);
+  releaseOffline();
+  await tick();
+  assert.deepEqual(writes, [false, true]);
+  assert.equal(entry.state.bridgedDeviceBasicInformation.reachable, true);
+});
 
 function levelControlFor(entry) {
   const { levelControl: Control, smartThingsBrightness: Driver } = entry.accessory.deviceType.behaviors;
@@ -192,6 +256,43 @@ test('publishes category-appropriate controls and sensor readings, with reversib
   assert.deepEqual(f.removed, [outlet.accessory.UUID]);
 });
 
+test('drops unsupported CO2 from restored Matter endpoints while continuing to report PM2.5', async () => {
+  const f = fixture();
+  const co2 = 'carbonDioxideConcentrationMeasurement';
+  const pm25 = 'pm25ConcentrationMeasurement';
+  const readings = { carbonDioxideMeasurement: { carbonDioxide: value(750, 'ppm') } };
+  const mixed = f.addDevice('mixed', 'Air quality', 'main', [], {
+    ...readings, dustSensor: { fineDustLevel: value(7, 'µg/m³') },
+  });
+  const co2Only = f.addDevice('co2', 'CO2', 'main', [], readings);
+
+  f.matter.clusterNames.CarbonDioxideConcentrationMeasurement = co2;
+  await f.bridge.start(f.matter, [mixed, co2Only]);
+  const original = f.byType('AirQualitySensor').accessory;
+  assert.equal(f.registered.size, 2);
+  assert.equal(original.clusters[co2].measuredValue, 750);
+  f.bridge.close();
+
+  const restored = new SmartThingsMatter(f.api, f.log);
+  for (const { accessory } of f.registered.values()) restored.restore(accessory);
+  delete f.matter.clusterNames.CarbonDioxideConcentrationMeasurement;
+  await restored.start(f.matter, [mixed, co2Only]);
+  assert.equal(f.registered.size, 1);
+  assert.ok(f.removed.includes(original.UUID));
+  const { accessory, state } = f.registered.get(original.UUID);
+  assert.equal(accessory.deviceType.behaviors[co2], undefined);
+  assert.equal(state[co2], undefined);
+  assert.equal(state[pm25].measuredValue, 7);
+
+  f.updates.length = 0;
+  const { status } = mixed.device.components[0];
+  status.carbonDioxideMeasurement.carbonDioxide = value(800, 'ppm');
+  restored.sync(mixed.device, 'main', 'carbonDioxideMeasurement');
+  status.dustSensor.fineDustLevel = value(10, 'µg/m³');
+  restored.sync(mixed.device, 'main', 'dustSensor');
+  assert.deepEqual(f.updates, [{ uuid: original.UUID, cluster: pm25, state: { measuredValue: 10 } }]);
+});
+
 test('absolute brightness still works on devices without a standard relative command', async () => {
   const f = fixture();
   const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
@@ -215,16 +316,51 @@ test('absolute brightness still works on devices without a standard relative com
 
 test('Matter absolute brightness forwards the requested transition in tenths of a second', async () => {
   const f = fixture();
+  const capability = 'winterdictionary35590.matterleveltransition';
   const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
     switch: { switch: value('on') }, switchLevel: { level: value(50) },
-  });
+  }, ['switch', 'switchLevel', capability]);
   await f.bridge.start(f.matter, [lamp]);
   const control = levelControlFor(f.byType('DimmableLight'));
   control.state = { onOffTransitionTime: 30 };
   await control.moveToLevelLogic(180, 25, false);
   await control.moveToLevelLogic(120, null, false);
   await control.moveToLevelLogic(0, 20, true);
-  assert.deepEqual(f.commands.map(c => c.arguments), [[71, 25], [47, 30], [0, 20]]);
+  assert.deepEqual(f.commands.map(c => [c.capability, c.command, c.arguments]), [
+    [capability, 'moveToLevel', [180, 25, false]],
+    [capability, 'moveToLevel', [120, 30, false]],
+    ['switchLevel', 'setLevel', [0, 20]],
+  ]);
+});
+
+test('MoveToLevel without OnOff preserves power and forwards ExecuteIfOff', async () => {
+  const f = fixture();
+  const capability = 'winterdictionary35590.matterleveltransition';
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
+    switch: { switch: value('off') }, switchLevel: { level: value(5) },
+  }, ['switch', 'switchLevel', capability]);
+  await f.bridge.start(f.matter, [lamp]);
+  const entry = f.byType('DimmableLight');
+  const control = levelControlFor(entry);
+  await control.moveToLevelLogic(127, 60, false, { executeIfOff: true });
+  assert.equal(entry.state.onOff.onOff, false);
+  assert.deepEqual(f.commands.map(c => [c.capability, c.command, c.arguments]), [
+    [capability, 'moveToLevel', [127, 60, true]],
+  ]);
+});
+
+test('MoveToLevel never falls back to the power-coupled SmartThings setLevel command', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+  });
+  await f.bridge.start(f.matter, [lamp]);
+  const entry = f.byType('DimmableLight');
+  const control = levelControlFor(entry);
+  await assert.rejects(control.moveToLevelLogic(127, 10, false), /without OnOff/);
+  entry.state.onOff.onOff = false;
+  await assert.rejects(control.moveToLevelLogic(127, 10, false, { executeIfOff: true }), /without OnOff/);
+  assert.deepEqual(f.commands, []);
 });
 
 test('forwards standard relative brightness without estimating the reported level', async () => {
@@ -324,14 +460,224 @@ test('color commands use SmartThings units', async () => {
   });
   await f.bridge.start(f.matter, [lamp]);
   const entry = f.byType('ExtendedColorLight');
-  const { colorControl } = entry.accessory.handlers;
-  await colorControl.moveToColorTemperatureLogic({ colorTemperatureMireds: 200 });
-  await colorControl.moveToColorLogic({ targetX: Math.round(0.64 * 65536), targetY: Math.round(0.33 * 65536) });
+  const { colorControl: Control, smartThingsColorTransition: Driver } = entry.accessory.deviceType.behaviors;
+  const driver = new Driver();
+  const control = Object.assign(new Control(), {
+    state: entry.state.colorControl, agent: { get: Type => Type === Driver ? driver : undefined },
+  });
+  await control.moveToColorTemperatureLogic(200, 0);
+  await control.moveToColorLogic(Math.round(0.64 * 65536), Math.round(0.33 * 65536), 0);
   assert.deepEqual(f.commands.map(c => [c.command, c.arguments]), [
     ['setColorTemperature', [4000]], ['setColor', [{ hue: 0, saturation: 100 }]],
   ]);
-  assert.equal(entry.state.colorControl.colorTemperatureMireds, 333);
+  assert.equal(entry.state.colorControl.colorTemperatureMireds, 200);
   assert.ok(Math.abs(entry.state.colorControl.currentX - Math.round(0.64 * 65536)) < 10);
+});
+
+test('a standard Matter lamp sends one combined color without replaying stale hue or saturation', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+    colorControl: { hue: value(10), saturation: value(20) },
+    colorTemperature: { colorTemperature: value(3000, 'K') },
+  });
+  await f.bridge.start(f.matter, [lamp]);
+  const entry = f.byType('ExtendedColorLight');
+  const { colorControl: Control, smartThingsColorTransition: Driver } = entry.accessory.deviceType.behaviors;
+  const driver = new Driver();
+  const control = Object.assign(new Control(), {
+    state: entry.state.colorControl, agent: { get: Type => Type === Driver ? driver : undefined },
+  });
+  assert.equal(entry.accessory.handlers.colorControl, undefined);
+  await control.moveToHueAndSaturationLogic(201, 173, 0);
+  assert.deepEqual(f.commands.map(c => [c.command, c.arguments]), [['setColor', [{ hue: 79, saturation: 68 }]]]);
+  assert.equal(control.state.currentHue, 201);
+  assert.equal(control.state.currentSaturation, 173);
+});
+
+test('the companion driver receives one native color command with the Matter transition time', async () => {
+  const f = fixture();
+  const capability = 'winterdictionary35590.matterlighttransition';
+  const status = {
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+    colorControl: { hue: value(0), saturation: value(100) },
+    colorTemperature: { colorTemperature: value(3000, 'K'), colorTemperatureRange: value({ minimum: 2200, maximum: 4000 }, 'K') },
+  };
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], status, [...Object.keys(status), capability]);
+  await f.bridge.start(f.matter, [lamp]);
+  const entry = f.byType('ExtendedColorLight');
+  const { colorControl: Control, smartThingsColorTransition: Driver } = entry.accessory.deviceType.behaviors;
+  const driver = new Driver();
+  const control = Object.assign(new Control(), {
+    state: {}, agent: { get: Type => Type === Driver ? driver : undefined },
+  });
+  assert.deepEqual(Control.features, ['HueSaturation', 'Xy', 'ColorTemperature']);
+  assert.equal(entry.accessory.handlers.colorControl, undefined, 'use the native behavior instead of the generic wrapper');
+
+  await control.moveToHueAndSaturationLogic(10, 200, 30);
+  await control.moveToColorLogic(Math.round(0.64 * 65536), Math.round(0.33 * 65536), 50);
+  await control.moveToColorTemperatureLogic(300, 100);
+  await control.moveToHueLogic(32768, 2, 20, true);
+  await control.moveToSaturationLogic(120, 40);
+  await control.stopMoveStepLogic();
+  assert.deepEqual(f.commands.map(c => [c.capability, c.command, c.arguments]), [
+    [capability, 'moveToHueAndSaturation', [10, 200, 30]],
+    [capability, 'moveToColor', [41943, 21627, 0, 254, 50]],
+    [capability, 'moveToColorTemperature', [300, 100]],
+    [capability, 'moveToHue', [32768, 2, 20, true, 254]],
+    [capability, 'moveToSaturation', [120, 40, 0]],
+    [capability, 'stopColor', undefined],
+  ]);
+  assert.equal(control.stopped, true);
+
+  lamp.device.components[0].status.switch.switch = value('off');
+  await control.moveToColorTemperatureLogic(350, 50);
+  assert.equal(f.commands.length, 6, 'temperature writes remain suppressed while the lamp is off');
+  assert.throws(() => control.stepColorLogic(), /not supported/);
+});
+
+test('changing to a transition-capable driver rebuilds the restored Matter endpoint', async () => {
+  const f = fixture();
+  const status = {
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+    colorControl: { hue: value(0), saturation: value(100) },
+    colorTemperature: { colorTemperature: value(3000, 'K') },
+  };
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], status);
+  await f.bridge.start(f.matter, [lamp]);
+  const old = f.byType('ExtendedColorLight').accessory;
+  f.bridge.close();
+
+  const restored = new SmartThingsMatter(f.api, f.log);
+  restored.restore(old);
+  lamp.device.components[0].capabilities.push('winterdictionary35590.matterlighttransition');
+  await restored.start(f.matter, [lamp]);
+  assert.deepEqual(f.removed, [old.UUID]);
+  assert.ok(f.byType('ExtendedColorLight').accessory.deviceType.behaviors.smartThingsColorTransition);
+});
+
+test('adding no-OnOff level support rebuilds a restored dimmable endpoint', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
+    switch: { switch: value('off') }, switchLevel: { level: value(5) },
+  });
+  await f.bridge.start(f.matter, [lamp]);
+  const old = f.byType('DimmableLight').accessory;
+  f.bridge.close();
+  const restored = new SmartThingsMatter(f.api, f.log);
+  restored.restore(old);
+  lamp.device.components[0].capabilities.push('winterdictionary35590.matterleveltransition');
+  await restored.start(f.matter, [lamp]);
+  assert.deepEqual(f.removed, [old.UUID]);
+  assert.equal(f.byType('DimmableLight').accessory.context.smartThingsLevelTransitionVersion, 1);
+});
+
+test('loads color temperature limits before registering a lamp with an empty startup snapshot', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {}, ['switch', 'switchLevel', 'colorTemperature']);
+  const started = Promise.withResolvers();
+  const snapshot = Promise.withResolvers();
+  lamp.device.refreshStatus = async () => {
+    started.resolve();
+    lamp.device.components[0].status = await snapshot.promise;
+    return true;
+  };
+
+  const starting = f.bridge.start(f.matter, [lamp]);
+  await started.promise;
+  assert.equal(f.registered.size, 0);
+  snapshot.resolve({
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+    colorTemperature: { colorTemperature: value(1800, 'K'), colorTemperatureRange: value({ minimum: 1780, maximum: 4000 }, 'K') },
+  });
+  await starting;
+
+  const entry = f.byType('ColorTemperatureLight');
+  assert.deepEqual(entry.accessory.clusters.colorControl, {
+    colorTempPhysicalMinMireds: 250, colorTempPhysicalMaxMireds: 561,
+    coupleColorTempToLevelMinMireds: 250, colorTemperatureMireds: 556, colorMode: 2, enhancedColorMode: 2,
+  });
+  await entry.accessory.handlers.colorControl.moveToColorTemperatureLogic({ colorTemperatureMireds: 556 });
+  assert.deepEqual(f.commands.map(c => [c.command, c.arguments]), [['setColorTemperature', [1799]]]);
+});
+
+test('updates color temperature limits when the first snapshot is unavailable', async t => {
+  for (const failure of ['offline', 'unavailable', 'error']) {
+    await t.test(failure, async () => {
+      const f = fixture();
+      const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {}, ['switch', 'switchLevel', 'colorTemperature']);
+      let refreshes = 0;
+      lamp.device.ensureOnline = async () => failure !== 'offline';
+      lamp.device.refreshStatus = async () => {
+        refreshes++;
+        if (failure === 'error') throw new Error('Snapshot unavailable');
+        return false;
+      };
+      await f.bridge.start(f.matter, [lamp]);
+      assert.equal(refreshes, failure === 'offline' ? 0 : 1);
+      const entry = f.byType('ColorTemperatureLight');
+      assert.equal(entry.state.colorControl.colorTempPhysicalMinMireds, 153);
+      assert.equal(entry.state.colorControl.colorTempPhysicalMaxMireds, 500);
+      assert.equal(entry.state.bridgedDeviceBasicInformation.reachable, false);
+
+      lamp.device.components[0].status = {
+        switch: { switch: value('on') }, switchLevel: { level: value(50) },
+        colorTemperature: { colorTemperature: value(1800, 'K'), colorTemperatureRange: value({ minimum: 1780, maximum: 4000 }, 'K') },
+      };
+      f.bridge.sync(lamp.device);
+      assert.equal(f.byType('ColorTemperatureLight'), entry);
+      assert.deepEqual(entry.state.colorControl, {
+        colorTempPhysicalMinMireds: 250, colorTempPhysicalMaxMireds: 561,
+        coupleColorTempToLevelMinMireds: 250, colorTemperatureMireds: 556, colorMode: 2, enhancedColorMode: 2,
+      });
+      assert.equal(entry.state.bridgedDeviceBasicInformation.reachable, true);
+      assert.deepEqual(f.removed, []);
+    });
+  }
+});
+
+test('corrects restored color temperature limits without replacing the endpoint', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {
+    switch: { switch: value('on') }, switchLevel: { level: value(50) },
+    colorTemperature: { colorTemperature: value(1800, 'K') },
+  });
+  await f.bridge.start(f.matter, [lamp]);
+  const original = f.byType('ColorTemperatureLight');
+  assert.equal(original.state.colorControl.colorTempPhysicalMaxMireds, 500);
+  f.bridge.close();
+
+  const restored = new SmartThingsMatter(f.api, f.log);
+  restored.restore(original.accessory);
+  lamp.device.refreshStatus = async () => {
+    lamp.device.components[0].status.colorTemperature.colorTemperatureRange = value({ minimum: 1780, maximum: 4000 }, 'K');
+    return true;
+  };
+  // Homebridge retains cluster state when an existing endpoint is registered again.
+  f.matter.registerPlatformAccessories = async (_plugin, _platform, [accessory]) => {
+    assert.equal(accessory.UUID, original.accessory.UUID);
+    original.accessory = accessory;
+  };
+  await restored.start(f.matter, [lamp]);
+  assert.equal(original.state.colorControl.colorTempPhysicalMinMireds, 250);
+  assert.equal(original.state.colorControl.colorTempPhysicalMaxMireds, 561);
+  assert.equal(original.state.colorControl.colorTemperatureMireds, 556);
+  assert.deepEqual(f.removed, []);
+});
+
+test('does not register endpoints after shutdown during the initial temperature snapshot', async () => {
+  const f = fixture();
+  const lamp = f.addDevice('lamp', 'Lamp', 'main', ['Light'], {}, ['switch', 'switchLevel', 'colorTemperature']);
+  const started = Promise.withResolvers();
+  const snapshot = Promise.withResolvers();
+  lamp.device.refreshStatus = () => { started.resolve(); return snapshot.promise; };
+  const starting = f.bridge.start(f.matter, [lamp]);
+  await started.promise;
+  f.bridge.close();
+  snapshot.resolve(false);
+  await starting;
+  assert.equal(f.registered.size, 0);
+  assert.deepEqual(f.removed, []);
 });
 
 test('Matter temperature commands never reach an off or unknown lamp, including when queued', async () => {

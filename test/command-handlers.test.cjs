@@ -84,6 +84,69 @@ test('light combined color mode awaits a command and reports false', async () =>
   assert.deepEqual(calls, [['colorControl', 'setColor', [{ hue: 50, saturation: 20 }], 'secondary']]);
 });
 
+test('combined-color light merges concurrent HomeKit hue and saturation writes', async () => {
+  const calls = [];
+  const service = makeService('lightService', 'LightService', async (...args) => { calls.push(args); return true; });
+  service.requireSetColor = true;
+  await Promise.all([service.setHue(284), service.setSaturation(68)]);
+  assert.deepEqual(calls, [['colorControl', 'setColor', [{ hue: 79, saturation: 68 }], 'secondary']]);
+  assert.deepEqual(service.currentColor, { hue: 79, saturation: 68 });
+  await service.setSaturation(40);
+  assert.deepEqual(calls[1], ['colorControl', 'setColor', [{ hue: 79, saturation: 40 }], 'secondary']);
+});
+
+test('all callers in a failed combined-color batch see the failure', async () => {
+  const calls = [];
+  const service = makeService('lightService', 'LightService', async (...args) => { calls.push(args); return false; });
+  service.requireSetColor = true;
+  const results = await Promise.allSettled([service.setHue(284), service.setSaturation(68)]);
+  assert.ok(results.every(result => result.status === 'rejected' && result.reason instanceof HapStatusError));
+  assert.deepEqual(calls, [['colorControl', 'setColor', [{ hue: 79, saturation: 68 }], 'secondary']]);
+  assert.deepEqual(service.currentColor, { hue: 10, saturation: 20 });
+});
+
+test('a later power command flushes a queued color before turning off', async () => {
+  const calls = [];
+  const service = makeService('lightService', 'LightService', async (...args) => { calls.push(args); return true; });
+  service.requireSetColor = true;
+  const color = service.setHue(284);
+  const off = service.setSwitchState(false);
+  await Promise.all([color, off]);
+  assert.deepEqual(calls, [
+    ['colorControl', 'setColor', [{ hue: 79, saturation: 20 }], 'secondary'],
+    ['switch', 'off', undefined, 'secondary'],
+  ]);
+});
+
+test('a later white-temperature command flushes a queued color first', async () => {
+  const calls = [];
+  const service = makeService('lightService', 'LightService', async (...args) => { calls.push(args); return true; });
+  service.requireSetColor = true;
+  service.colorTemperatureRange = { minimum: 2000, maximum: 6500 };
+  const color = service.setHue(284);
+  const temperature = service.setColorTemp(250);
+  await Promise.all([color, temperature]);
+  assert.deepEqual(calls, [
+    ['colorControl', 'setColor', [{ hue: 79, saturation: 20 }], 'secondary'],
+    ['colorTemperature', 'setColorTemperature', [4000], 'secondary'],
+  ]);
+});
+
+test('a failed combined-color batch does not block a later power command', async () => {
+  const calls = [];
+  const service = makeService('lightService', 'LightService', async (...args) => {
+    calls.push(args);
+    return args[0] !== 'colorControl';
+  });
+  service.requireSetColor = true;
+  const color = service.setHue(284);
+  const off = service.setSwitchState(false);
+  const [colorResult, offResult] = await Promise.allSettled([color, off]);
+  assert.equal(colorResult.status, 'rejected');
+  assert.equal(offResult.status, 'fulfilled');
+  assert.deepEqual(calls.map(call => call[1]), ['setColor', 'off']);
+});
+
 test('missing characteristic values fail promptly without affecting other fields', async t => {
   for (const [file, type, method] of [
     ['lightService', 'LightService', 'getSwitchState'],

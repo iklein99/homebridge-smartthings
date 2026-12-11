@@ -4,6 +4,7 @@ import type { MultiServiceAccessory } from './multiServiceAccessory';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings';
 import { Command } from './services/smartThingsCommand';
 import { smartThingsToXy, xyToSmartThings } from './matterColor';
+import { withSmartThingsColorControl } from './matterColorControl';
 import { withSmartThingsLevelControl, type WriteStep } from './matterLevelControl';
 
 type Component = MultiServiceAccessory['components'][number];
@@ -22,7 +23,10 @@ type Endpoint = {
   clusters: Cluster[];
   handlers?: MatterAccessory['handlers'];
 };
-type Entry = { accessory: MatterAccessory; endpoint: Endpoint; componentId: string; applied: Map<string, string> };
+type Entry = {
+  accessory: MatterAccessory; endpoint: Endpoint; componentId: string; applied: Map<string, string>;
+  reachableUpdate?: Promise<void>;
+};
 type CommandWriter = (commands: Command[]) => Promise<boolean>;
 type SendCommand = (capability: string, command: string, args?: unknown[], write?: CommandWriter) => Promise<void>;
 
@@ -36,8 +40,12 @@ const HUE_SATURATION = 0;
 const COLOR_TEMPERATURE = 2;
 const LEVEL_MAX = 254;
 const SWITCH_LEVEL_STEP = 'statelessSwitchLevelStep';
+const MATTER_LIGHT_TRANSITION = 'winterdictionary35590.matterlighttransition';
+const MATTER_LEVEL_TRANSITION = 'winterdictionary35590.matterleveltransition';
 const CT_MIN = 153;
 const CT_MAX = 500;
+const CO2_CLUSTER = 'carbonDioxideConcentrationMeasurement';
+const PM25_CLUSTER = 'pm25ConcentrationMeasurement';
 
 function read(component: Component, capability: string, attribute: string): Reading | undefined {
   const attrs = component.status[capability] as Record<string, Reading> | undefined;
@@ -136,22 +144,22 @@ function sensorEndpoints(matter: MatterAPI, component: Component): Endpoint[] {
   return out;
 }
 
-function airQualityEndpoint(matter: MatterAPI, component: Component): Endpoint | undefined {
-  if (!component.capabilities.includes('carbonDioxideMeasurement') && !component.capabilities.includes('dustSensor')) {
+function airQualityEndpoint(matter: MatterAPI, component: Component, supportedClusters: ReadonlySet<string>): Endpoint | undefined {
+  const hasCo2 = supportedClusters.has(CO2_CLUSTER) && component.capabilities.includes('carbonDioxideMeasurement');
+  const hasDust = supportedClusters.has(PM25_CLUSTER) && component.capabilities.includes('dustSensor');
+  if (!hasCo2 && !hasDust) {
     return undefined;
   }
   const base = matter.deviceTypes.AirQualitySensor;
   const optional = base.requirements.server.optional;
   // The mandatory rating is unknown; the optional clusters carry actual readings.
   const clusters: Cluster[] = [{ name: 'airQuality', initial: { airQuality: 0 }, capabilities: [], read: () => undefined }];
-  const hasCo2 = component.capabilities.includes('carbonDioxideMeasurement');
-  const hasDust = component.capabilities.includes('dustSensor');
   const type = base.with(
     ...(hasCo2 ? [optional.CarbonDioxideConcentrationMeasurement.with('NumericMeasurement')] : []),
     ...(hasDust ? [optional.Pm25ConcentrationMeasurement.with('NumericMeasurement')] : []),
   );
   if (hasCo2) {
-    clusters.push({ name: 'carbonDioxideConcentrationMeasurement', capabilities: ['carbonDioxideMeasurement'],
+    clusters.push({ name: CO2_CLUSTER, capabilities: ['carbonDioxideMeasurement'],
       initial: { measuredValue: null, minMeasuredValue: 0, maxMeasuredValue: 1000000, measurementMedium: 0, measurementUnit: 0 },
       read: () => {
         const reading = read(component, 'carbonDioxideMeasurement', 'carbonDioxide');
@@ -161,7 +169,7 @@ function airQualityEndpoint(matter: MatterAPI, component: Component): Endpoint |
     });
   }
   if (hasDust) {
-    clusters.push({ name: 'pm25ConcentrationMeasurement', capabilities: ['dustSensor'],
+    clusters.push({ name: PM25_CLUSTER, capabilities: ['dustSensor'],
       initial: { measuredValue: null, minMeasuredValue: 0, maxMeasuredValue: 100000, measurementMedium: 0, measurementUnit: 4 },
       read: () => {
         const reading = read(component, 'dustSensor', 'fineDustLevel');
@@ -242,8 +250,10 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
     return undefined;
   }
   const dimmable = capabilities.includes('switchLevel');
+  const nativeLevelTransitions = dimmable && capabilities.includes(MATTER_LEVEL_TRANSITION);
   const color = dimmable && capabilities.includes('colorControl') && capabilities.includes('colorTemperature');
   const temperature = dimmable && capabilities.includes('colorTemperature');
+  const nativeColorTransitions = temperature && capabilities.includes(MATTER_LIGHT_TRANSITION);
   const light = categories.includes('Light') || color || temperature || (dimmable && !categories.includes('SmartPlug'));
   const types = matter.deviceTypes;
   const baseType = color ? types.ExtendedColorLight : temperature ? types.ColorTemperatureLight : dimmable
@@ -314,11 +324,15 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
     });
     // Homebridge's handler wrapper does not forward StepWithOnOff. Compose
     // the native level cluster with the SmartThings driver instead.
-    type = withSmartThingsLevelControl(baseType, async (level, transitionTime) => {
+    type = withSmartThingsLevelControl(baseType, async (level, transitionTime, withOnOff, executeIfOff) => {
       const percent = level === 0 ? 0 : Math.max(1, Math.round(level * 100 / LEVEL_MAX));
       // SmartThings Zigbee and Matter drivers use tenths of a second.
-      await send('switchLevel', 'setLevel', [percent, transitionTime ?? 0]);
-    }, writeStep);
+      if (withOnOff) {
+        await send('switchLevel', 'setLevel', [percent, transitionTime ?? 0]);
+      } else {
+        await send(MATTER_LEVEL_TRANSITION, 'moveToLevel', [level, transitionTime ?? 0, executeIfOff]);
+      }
+    }, writeStep, nativeLevelTransitions);
   }
   if (temperature) {
     const { min, max } = temperatureRange(component);
@@ -327,6 +341,9 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
         coupleColorTempToLevelMinMireds: min, colorTemperatureMireds: max,
         colorMode: COLOR_TEMPERATURE, enhancedColorMode: COLOR_TEMPERATURE },
       read: () => {
+        const { min, max } = temperatureRange(component);
+        const limits = { colorTempPhysicalMinMireds: min, colorTempPhysicalMaxMireds: max,
+          coupleColorTempToLevelMinMireds: min };
         const temp = read(component, 'colorTemperature', 'colorTemperature');
         const kelvin = numberIn(temp?.value, 1000, 100000);
         const hue = read(component, 'colorControl', 'hue');
@@ -342,17 +359,17 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
             currentSaturation: Math.round(s * LEVEL_MAX / 100) });
         }
         if (!Object.keys(state).length) {
-          return undefined;
+          return limits;
         }
         const mode = state.currentHue !== undefined && (state.colorTemperatureMireds === undefined ||
           Math.max(timestamp(hue), timestamp(saturation)) > timestamp(temp)) ? HUE_SATURATION : COLOR_TEMPERATURE;
-        return { ...state, colorMode: mode, enhancedColorMode: mode };
+        return { ...limits, ...state, colorMode: mode, enhancedColorMode: mode };
       },
     });
     const colorHandlers: NonNullable<typeof handlers.colorControl> = {
       // matter.js also calls this when it switches between color modes.
       stopAllColorMovement: () => undefined,
-      moveToColorTemperatureLogic: async ({ colorTemperatureMireds }) => {
+      moveToColorTemperatureLogic: async ({ colorTemperatureMireds, transitionTime }) => {
         const requested = numberIn(colorTemperatureMireds, 1, 65279);
         if (requested === undefined) {
           throw new Error('Invalid Matter color temperature');
@@ -362,7 +379,11 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
           return;
         }
         const { min, max } = temperatureRange(component);
-        await send('colorTemperature', 'setColorTemperature', [Math.round(1000000 / Math.max(min, Math.min(max, requested)))],
+        const target = Math.max(min, Math.min(max, requested));
+        const capability = nativeColorTransitions ? MATTER_LIGHT_TRANSITION : 'colorTemperature';
+        const command = nativeColorTransitions ? 'moveToColorTemperature' : 'setColorTemperature';
+        const args = nativeColorTransitions ? [target, transitionTime ?? 0] : [Math.round(1000000 / target)];
+        await send(capability, command, args,
           async commands => {
             let skipped = false;
             const sent = await writeTemperature(commands, () => {
@@ -375,29 +396,60 @@ function switchEndpoint(matter: MatterAPI, component: Component, categories: str
     };
     if (color) {
       const setColor = (hue: number, saturation: number) => send('colorControl', 'setColor', [{ hue, saturation }]);
-      colorHandlers.moveToHueAndSaturationLogic = ({ hue, saturation }) =>
-        setColor(Math.round(hue * 100 / LEVEL_MAX), Math.round(saturation * 100 / LEVEL_MAX));
-      colorHandlers.moveToColorLogic = ({ targetX, targetY }) => {
+      colorHandlers.moveToHueAndSaturationLogic = ({ hue, saturation, transitionTime }) => nativeColorTransitions
+        ? send(MATTER_LIGHT_TRANSITION, 'moveToHueAndSaturation', [hue, saturation, transitionTime ?? 0])
+        : setColor(Math.round(hue * 100 / LEVEL_MAX), Math.round(saturation * 100 / LEVEL_MAX));
+      colorHandlers.moveToColorLogic = ({ targetX, targetY, transitionTime }) => {
         const { hue, saturation } = xyToSmartThings(targetX, targetY);
-        return setColor(hue, saturation);
+        return nativeColorTransitions
+          ? send(MATTER_LIGHT_TRANSITION, 'moveToColor', [targetX, targetY,
+            Math.round(hue * LEVEL_MAX / 100), Math.round(saturation * LEVEL_MAX / 100), transitionTime ?? 0])
+          : setColor(hue, saturation);
       };
       // Standalone hue/saturation writes keep the other value from the device.
-      colorHandlers.moveToHueLogic = async ({ targetHue, isEnhancedHue }) => {
+      colorHandlers.moveToHueLogic = async ({ targetHue, direction, transitionTime, isEnhancedHue }) => {
         const saturation = numberIn(read(component, 'colorControl', 'saturation')?.value, 0, 100);
         if (saturation === undefined) {
           throw new Error('SmartThings saturation unavailable');
         }
-        await setColor(Math.round(targetHue * 100 / (isEnhancedHue ? 65535 : LEVEL_MAX)), saturation);
+        if (nativeColorTransitions) {
+          await send(MATTER_LIGHT_TRANSITION, 'moveToHue', [targetHue, direction, transitionTime ?? 0,
+            !!isEnhancedHue, Math.round(saturation * LEVEL_MAX / 100)]);
+        } else {
+          await setColor(Math.round(targetHue * 100 / (isEnhancedHue ? 65535 : LEVEL_MAX)), saturation);
+        }
       };
-      colorHandlers.moveToSaturationLogic = async ({ targetSaturation }) => {
+      colorHandlers.moveToSaturationLogic = async ({ targetSaturation, transitionTime }) => {
         const hue = numberIn(read(component, 'colorControl', 'hue')?.value, 0, 100);
         if (hue === undefined) {
           throw new Error('SmartThings hue unavailable');
         }
-        await setColor(hue, Math.round(targetSaturation * 100 / LEVEL_MAX));
+        if (nativeColorTransitions) {
+          await send(MATTER_LIGHT_TRANSITION, 'moveToSaturation', [targetSaturation, transitionTime ?? 0,
+            Math.round(hue * LEVEL_MAX / 100)]);
+        } else {
+          await setColor(hue, Math.round(targetSaturation * 100 / LEVEL_MAX));
+        }
       };
     }
-    handlers.colorControl = colorHandlers;
+    if (nativeColorTransitions || color) {
+      type = withSmartThingsColorControl(type, {
+        temperature: async (mireds, time) => colorHandlers.moveToColorTemperatureLogic!({
+          colorTemperatureMireds: mireds, transitionTime: time,
+        }),
+        hueSaturation: async (hue, saturation, time) => colorHandlers.moveToHueAndSaturationLogic!({
+          hue, saturation, transitionTime: time,
+        }),
+        color: async (targetX, targetY, time) => colorHandlers.moveToColorLogic!({ targetX, targetY, transitionTime: time }),
+        hue: async (targetHue, direction, time, isEnhancedHue) => colorHandlers.moveToHueLogic!({
+          targetHue, direction, transitionTime: time, isEnhancedHue,
+        }),
+        saturation: async (targetSaturation, time) => colorHandlers.moveToSaturationLogic!({ targetSaturation, transitionTime: time }),
+        stop: () => nativeColorTransitions ? send(MATTER_LIGHT_TRANSITION, 'stopColor') : Promise.resolve(),
+      }, color, nativeColorTransitions);
+    } else {
+      handlers.colorControl = colorHandlers;
+    }
   }
   return { kind: light ? 'Light' : 'Outlet', type, clusters, handlers };
 }
@@ -407,6 +459,7 @@ export class SmartThingsMatter {
   private readonly entries = new Map<string, Entry[]>();
   private readonly cached = new Map<string, MatterAccessory>();
   private readonly removed = new Set<string>();
+  private readonly registering = new Set<string>();
   private stopped = false;
   private matter?: MatterAPI;
 
@@ -428,25 +481,78 @@ export class SmartThingsMatter {
 
   async start(matter: MatterAPI, devices: Device[]): Promise<void> {
     this.matter = matter;
-    const desired = devices.flatMap(({ device, metadata }) => this.describe(matter, device, metadata));
+    await this.prepare(devices);
+    if (this.stopped) {
+      return;
+    }
+    const supportedClusters = new Set<string>(Object.values(matter.clusterNames));
+    const desired = devices.flatMap(({ device, metadata }) => this.describe(matter, device, metadata, supportedClusters));
     const wanted = new Set(desired.map(([, entry]) => entry.accessory.UUID));
     await this.remove([...this.cached.values()].filter(accessory => !wanted.has(accessory.UUID)));
-    // Homebridge can restore an endpoint without noticing newly added metering
-    // clusters. Re-register it before publishing updates to those clusters.
-    const changedMeters = desired.flatMap(([, entry]) => {
+    // Re-register restored endpoints with unsupported clusters or a changed meter layout.
+    const changedEndpoints = desired.flatMap(([, entry]) => {
       const cached = this.cached.get(entry.accessory.UUID);
       if (!cached) {
         return [];
       }
+      const oldClusters = cached.clusters ?? {};
+      const newClusters = entry.accessory.clusters ?? {};
       const names = ['electricalPowerMeasurement', 'electricalEnergyMeasurement'];
-      const hasMeter = names.some(name => name in (entry.accessory.clusters ?? {}));
-      const oldPower = cached.clusters?.electricalPowerMeasurement ?? {};
-      const newPower = entry.accessory.clusters?.electricalPowerMeasurement ?? {};
-      return (hasMeter && cached.context.smartThingsMeterVersion !== 1) ||
-        names.some(name => (name in (cached.clusters ?? {})) !== (name in (entry.accessory.clusters ?? {}))) ||
+      const hasMeter = names.some(name => name in newClusters);
+      const oldPower = oldClusters.electricalPowerMeasurement ?? {};
+      const newPower = newClusters.electricalPowerMeasurement ?? {};
+      const hasUnsupportedCluster = Object.keys(oldClusters).some(name => !supportedClusters.has(name));
+      const colorTransitionChanged = !!cached.context.smartThingsColorTransitionVersion !==
+        !!entry.accessory.context.smartThingsColorTransitionVersion;
+      const levelTransitionChanged = !!cached.context.smartThingsLevelTransitionVersion !==
+        !!entry.accessory.context.smartThingsLevelTransitionVersion;
+      return hasUnsupportedCluster || colorTransitionChanged || levelTransitionChanged ||
+        (hasMeter && cached.context.smartThingsMeterVersion !== 1) ||
+        names.some(name => (name in oldClusters) !== (name in newClusters)) ||
         ['voltage', 'activeCurrent'].some(name => (name in oldPower) !== (name in newPower)) ? [cached] : [];
     });
-    await this.remove(changedMeters);
+    await this.remove(changedEndpoints);
+    await this.publish(matter, desired, devices.length);
+  }
+
+  /** Register additions without reconciling or removing previously published endpoints. */
+  async addDevices(devices: Device[]): Promise<void> {
+    const matter = this.matter;
+    if (!matter || this.stopped) {
+      return;
+    }
+    const additions = devices.filter(({ device }) => !this.entries.has(device.id));
+    await this.prepare(additions);
+    if (this.stopped) {
+      return;
+    }
+    const supportedClusters = new Set<string>(Object.values(matter.clusterNames));
+    const desired = additions.flatMap(({ device, metadata }) => this.describe(matter, device, metadata, supportedClusters));
+    await this.publish(matter, desired, additions.length);
+  }
+
+  private async prepare(devices: Device[]): Promise<void> {
+    // ColorControl needs device-specific limits before registration. If a hub is
+    // unavailable now, subsequent state updates will also refresh these limits.
+    for (const { device } of devices) {
+      if (this.stopped) {
+        return;
+      }
+      if (this.removed.has(device.id) || !device.components.some(component =>
+        ['switch', 'switchLevel', 'colorTemperature'].every(capability => component.capabilities.includes(capability)))) {
+        continue;
+      }
+      try {
+        if (await device.ensureOnline()) {
+          await device.refreshStatus();
+        }
+      } catch (error) {
+        this.log.debug(`Could not load Matter color temperature limits for ${device.name}: ${error}`);
+      }
+    }
+  }
+
+  private async publish(matter: MatterAPI, desired: Array<[MultiServiceAccessory, Entry]>, deviceCount: number): Promise<void> {
     let published = 0;
     for (const [device, entry] of desired) {
       if (this.stopped) {
@@ -456,6 +562,11 @@ export class SmartThingsMatter {
         continue;
       }
       const { accessory } = entry;
+      if (this.registering.has(accessory.UUID) ||
+        this.entries.get(device.id)?.some(existing => existing.accessory.UUID === accessory.UUID)) {
+        continue;
+      }
+      this.registering.add(accessory.UUID);
       try {
         await matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
         // Homebridge 2.1 queues registration and resolves the public call before
@@ -483,14 +594,18 @@ export class SmartThingsMatter {
         this.syncEntry(matter, device, entry);
       } catch (error) {
         this.log.warn(`Matter registration failed for ${accessory.displayName}: ${error}`);
+      } finally {
+        this.registering.delete(accessory.UUID);
       }
     }
-    if (devices.length) {
+    if (deviceCount) {
       this.log.info(`SmartThings Matter published ${published}/${desired.length} endpoints for ${this.entries.size} devices`);
     }
   }
 
-  private describe(matter: MatterAPI, device: MultiServiceAccessory, metadata: DeviceMetadata): Array<[MultiServiceAccessory, Entry]> {
+  private describe(matter: MatterAPI, device: MultiServiceAccessory, metadata: DeviceMetadata,
+    supportedClusters: ReadonlySet<string>,
+  ): Array<[MultiServiceAccessory, Entry]> {
     return device.components.flatMap(component => {
       const componentInfo = metadata.components?.find(c => c.id === component.componentId);
       const powerUuid = this.uuid(device.id, component.componentId, 'power');
@@ -501,7 +616,8 @@ export class SmartThingsMatter {
           throw new Error(`SmartThings command failed: ${capability}.${command}`);
         }
         if (capability !== SWITCH_LEVEL_STEP) {
-          applied.delete(capability === 'switch' ? 'onOff' : capability === 'switchLevel' ? 'levelControl' : 'colorControl');
+          applied.delete(capability === 'switch' ? 'onOff' :
+            capability === 'switchLevel' || capability === MATTER_LEVEL_TRANSITION ? 'levelControl' : 'colorControl');
         }
         this.log.debug(`Matter ${capability}.${command} accepted for ${device.name}`);
       };
@@ -513,21 +629,33 @@ export class SmartThingsMatter {
           this.log.debug(`Matter ${withOnOff ? 'StepWithOnOff' : 'Step'} received for ${device.name}`);
           return step(delta, withOnOff, minLevel);
         }, (commands, beforeSend) => device.sendCommands(commands, undefined, false, beforeSend));
-      const air = airQualityEndpoint(matter, component);
+      const air = airQualityEndpoint(matter, component, supportedClusters);
       const endpoints = [...(power ? [power] : []), ...sensorEndpoints(matter, component), ...(air ? [air] : [])];
-      return endpoints.map((endpoint): [MultiServiceAccessory, Entry] => {
+      const supportedEndpoints = endpoints.flatMap(endpoint => {
+        const clusters = endpoint.clusters.filter(cluster => supportedClusters.has(cluster.name));
+        return clusters.length ? [{ endpoint, clusters }] : [];
+      });
+      return supportedEndpoints.map(({ endpoint, clusters }): [MultiServiceAccessory, Entry] => {
         const uuid = endpoint === power ? powerUuid : this.uuid(device.id, component.componentId, endpoint.kind);
         const componentName = componentInfo?.label || component.componentId;
         const baseName = component.componentId === 'main' ? device.name : `${device.name} ${componentName}`;
-        const suffix = endpoints.length > 1 && endpoint !== power ? ` ${endpoint.kind}` : '';
-        const clusters: Clusters = Object.fromEntries(endpoint.clusters.map(c => [c.name, { ...c.initial, ...c.read() }]));
+        const suffix = supportedEndpoints.length > 1 && endpoint !== power ? ` ${endpoint.kind}` : '';
+        const initialState: Clusters = Object.fromEntries(clusters.map(c => [c.name, { ...c.initial, ...c.read() }]));
         const accessory: MatterAccessory = {
           UUID: uuid, displayName: fitLabel(baseName, 32 - Buffer.byteLength(suffix)) + suffix,
           serialNumber: uuid.replaceAll('-', ''), manufacturer: fitLabel(metadata.manufacturerName || 'SmartThings', 32),
-          model: endpoint.kind, deviceType: endpoint.type, clusters, handlers: endpoint.handlers,
-          context: { smartThingsDeviceId: device.id, smartThingsMeterVersion: 1 },
+          model: endpoint.kind, deviceType: endpoint.type, clusters: initialState, handlers: endpoint.handlers,
+          context: { smartThingsDeviceId: device.id, smartThingsMeterVersion: 1,
+            smartThingsLevelTransitionVersion: endpoint === power && component.capabilities.includes(MATTER_LEVEL_TRANSITION) ? 1 : 0,
+            smartThingsColorTransitionVersion: endpoint === power && component.capabilities.includes('colorTemperature') &&
+              component.capabilities.includes(MATTER_LIGHT_TRANSITION) ? 1 : 0 },
         };
-        return [device, { accessory, endpoint, componentId: component.componentId, applied: endpoint === power ? applied : new Map() }];
+        return [device, {
+          accessory,
+          endpoint: { ...endpoint, clusters },
+          componentId: component.componentId,
+          applied: endpoint === power ? applied : new Map(),
+        }];
       });
     });
   }
@@ -554,19 +682,36 @@ export class SmartThingsMatter {
     const states = endpoint.clusters.map(cluster => ({ cluster, attrs: cluster.read() }));
     // Power is the primary state of an actuator; a multimeasurement sensor can
     // still be reachable while one individual reading is missing.
-    const reachable = available && (endpoint.handlers ? !!states[0].attrs : states.some(s => !!s.attrs));
+    const reachable = available && device.isOnline() && (endpoint.handlers ? !!states[0].attrs : states.some(s => !!s.attrs));
     const update = (cluster: string, attrs: Attributes) => {
       const value = JSON.stringify(attrs);
       if (applied.get(cluster) === value) {
         return;
       }
       applied.set(cluster, value);
-      void matter.updateAccessoryState(accessory.UUID, cluster, attrs).catch(error => {
-        if (applied.get(cluster) === value) {
-          applied.delete(cluster);
+      const send = () => {
+        if (this.stopped || this.removed.has(device.id)) {
+          return Promise.resolve();
         }
-        this.log.debug(`Could not update Matter ${cluster} for ${accessory.displayName}: ${error}`);
-      });
+        return matter.updateAccessoryState(accessory.UUID, cluster, attrs).catch(error => {
+          if (applied.get(cluster) === value) {
+            applied.delete(cluster);
+          }
+          this.log.debug(`Could not update Matter ${cluster} for ${accessory.displayName}: ${error}`);
+        });
+      };
+      if (cluster === 'bridgedDeviceBasicInformation') {
+        // Keep rapid offline/online updates ordered even if Homebridge resolves writes out of order.
+        const pending = entry.reachableUpdate ? entry.reachableUpdate.then(send) : send();
+        entry.reachableUpdate = pending;
+        void pending.then(() => {
+          if (entry.reachableUpdate === pending) {
+            entry.reachableUpdate = undefined;
+          }
+        });
+      } else {
+        void send();
+      }
     };
     for (const { cluster, attrs } of states) {
       if (attrs && (!capability || cluster.capabilities.includes(capability))) {

@@ -102,6 +102,25 @@ test('initial discovery fetches cloud metadata and subsequent discovery uses cac
   assert.deepEqual(f.cloudCalls, []);
 });
 
+test('an optional startup metadata refresh discovers a changed driver profile without polling the cloud', async t => {
+  const f = setup(t, { RefreshDeviceMetadataOnStart: true });
+  cache(f.directory, [device('a')]);
+  const updated = device('a');
+  updated.components[0].capabilities.push({ id: 'winterdictionary35590.matterlighttransition' });
+  f.platform.axInstance.get = async p => { f.cloudCalls.push(p); return { data: { items: [updated] } }; };
+  assert.deepEqual(await f.platform.getOnlineDevices(), [updated]);
+  assert.deepEqual(await f.platform.getOnlineDevices(), [updated]);
+  assert.deepEqual(f.cloudCalls, ['devices']);
+});
+
+test('an unavailable cloud keeps the cached profile during the optional startup refresh', async t => {
+  const f = setup(t, { RefreshDeviceMetadataOnStart: true });
+  cache(f.directory, [device('a')]);
+  assert.deepEqual(await f.platform.getOnlineDevices(), [device('a')]);
+  assert.deepEqual(await f.platform.getOnlineDevices(), [device('a')]);
+  assert.deepEqual(f.cloudCalls, ['devices']);
+});
+
 test('new local ID refreshes the catalog and retains cached entries absent from cloud result', async t => {
   const f = setup(t);
   cache(f.directory, [device('old')]);

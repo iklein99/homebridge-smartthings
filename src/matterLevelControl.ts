@@ -4,9 +4,10 @@ import type { Behavior, MutableEndpoint } from '@matter/node' with { 'resolution
 type DimmableLight = MatterAPI['deviceTypes']['DimmableLight'];
 type LevelControl = DimmableLight['behaviors']['levelControl'];
 export type WriteStep = (delta: number, withOnOff: boolean, minLevel: number) => Promise<void>;
+type LevelOptions = { executeIfOff?: boolean };
 
 /** Use the Behavior class from the Matter.js runtime already loaded by Homebridge. */
-function behaviorClass(derived: Behavior.Type): typeof Behavior {
+export function behaviorClass(derived: Behavior.Type): typeof Behavior {
   let base = derived;
   while (Object.getPrototypeOf(base) !== Function.prototype) {
     base = Object.getPrototypeOf(base) as Behavior.Type;
@@ -15,8 +16,8 @@ function behaviorClass(derived: Behavior.Type): typeof Behavior {
 }
 
 export function withSmartThingsLevelControl(type: MutableEndpoint,
-  writeLevel: (level: number, transitionTime: number | null) => Promise<void>,
-  writeStep: WriteStep): MutableEndpoint {
+  writeLevel: (level: number, transitionTime: number | null, withOnOff: boolean, executeIfOff: boolean) => Promise<void>,
+  writeStep: WriteStep, nativeMoveToLevel = false): MutableEndpoint {
   const LevelControlServer = type.behaviors.levelControl as LevelControl;
   const LocalBehavior = behaviorClass(LevelControlServer);
 
@@ -26,8 +27,8 @@ export function withSmartThingsLevelControl(type: MutableEndpoint,
   class SmartThingsBrightness extends LocalBehavior {
     static override readonly id = 'smartThingsBrightness';
 
-    write(level: number, transitionTime: number | null): Promise<void> {
-      return writeLevel(level, transitionTime);
+    write(level: number, transitionTime: number | null, withOnOff: boolean, executeIfOff: boolean): Promise<void> {
+      return writeLevel(level, transitionTime, withOnOff, executeIfOff);
     }
 
     step(delta: number, withOnOff: boolean, minLevel: number): Promise<void> {
@@ -41,11 +42,18 @@ export function withSmartThingsLevelControl(type: MutableEndpoint,
       return this.endpoint.stateOf('onOff').onOff === true;
     }
 
-    override async moveToLevelLogic(level: number, transitionTime: number | null, withOnOff: boolean, options = {}): Promise<void> {
+    override async moveToLevelLogic(level: number, transitionTime: number | null, withOnOff: boolean,
+      options: LevelOptions = {}): Promise<void> {
       const target = Math.max(this.minLevel, Math.min(this.maxLevel, level));
       const effectiveTime = transitionTime ?? this.state.onOffTransitionTime ?? null;
-      if (withOnOff || this.switchIsOn) {
-        await this.agent.get(SmartThingsBrightness).write(withOnOff && target === this.minLevel ? 0 : target, effectiveTime);
+      if (withOnOff || this.switchIsOn || options.executeIfOff === true) {
+        if (!withOnOff && !nativeMoveToLevel) {
+          // setLevel maps to MoveToLevelWithOnOff and can turn on a lamp even
+          // when the bridge's last known power state is stale.
+          throw new Error('This device does not support MoveToLevel without OnOff');
+        }
+        await this.agent.get(SmartThingsBrightness).write(withOnOff && target === this.minLevel ? 0 : target,
+          effectiveTime, withOnOff, options.executeIfOff === true);
       }
       // Matter.js 0.17 couples OnOff synchronously. Acquire both clusters
       // asynchronously if a SmartThings report is still being applied.

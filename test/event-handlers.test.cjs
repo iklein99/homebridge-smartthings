@@ -350,3 +350,67 @@ test('valid event restores an offline device while invalid event cannot', () => 
   h.processEvent(ev());
   assert.equal(h.isOnline(), true);
 });
+
+test('health events update availability and older events cannot undo an offline state', async () => {
+  const { h, platform } = handler();
+  await new Promise(resolve => setImmediate(resolve));
+  const updates = [];
+  platform.updateMatterState = device => updates.push(device.isOnline());
+  platform.hasLocalEventsFor = () => true;
+  h.components.push({ componentId: 'main', capabilities: ['switch'], status: {} });
+  h.processEvent(ev({ eventTime: 1000 }));
+  assert.equal(h.processHealthEvent('OFFLINE', 2000), true);
+  assert.equal(h.isOnline(), false);
+  assert.equal(h.hasRecentLocalEvent('main', 'switch', 'switch'), false);
+  h.processEvent(ev({ value: 'off', eventTime: 1500 }));
+  assert.equal(h.isOnline(), false, 'an older capability event must not restore availability');
+  assert.equal(h.processHealthEvent('ONLINE', 1999), false);
+  assert.equal(h.isOnline(), false);
+  assert.equal(h.processHealthEvent('ONLINE', 3000), true);
+  assert.equal(h.isOnline(), true);
+  assert.deepEqual(updates, [true, false, false, true]);
+});
+
+test('an in-flight health snapshot cannot overwrite a later health event', async () => {
+  const { h, platform } = handler();
+  await new Promise(resolve => setImmediate(resolve));
+  let resolveHealth;
+  platform.getDeviceData = async () => new Promise(resolve => { resolveHealth = resolve; });
+  const pending = h.refreshHealth();
+  h.processHealthEvent('OFFLINE', 3000);
+  resolveHealth({ state: 'ONLINE', lastUpdatedDate: new Date(1000).toISOString() });
+  assert.equal(await pending, false);
+  assert.equal(h.isOnline(), false);
+  platform.getDeviceData = async () => ({ state: 'ONLINE', lastUpdatedDate: new Date(2000).toISOString() });
+  assert.equal(await h.refreshHealth(), false, 'an older cached health response cannot override the event');
+});
+
+test('reconciliation checks health even for a previously online device', async () => {
+  const { h, platform } = handler();
+  await new Promise(resolve => setImmediate(resolve));
+  let statusReads = 0;
+  platform.getDeviceData = async (_id, type) => {
+    if (type === 'health') return { state: 'OFFLINE' };
+    statusReads++;
+    return { components: {} };
+  };
+  assert.equal(h.isOnline(), true);
+  assert.equal(await h.resyncState(), false);
+  assert.equal(h.isOnline(), false);
+  assert.equal(statusReads, 0);
+});
+
+test('an offline event during state reconciliation prevents publishing the snapshot as available', async () => {
+  const { h, platform } = handler();
+  await new Promise(resolve => setImmediate(resolve));
+  h.components.push({ componentId: 'main', capabilities: ['switch'], status: {} });
+  let resolveStatus;
+  platform.getDeviceData = async (_id, type) => type === 'health' ? { state: 'ONLINE' } :
+    new Promise(resolve => { resolveStatus = resolve; });
+  const pending = h.resyncState();
+  await new Promise(resolve => setImmediate(resolve));
+  h.processHealthEvent('OFFLINE', Date.now());
+  resolveStatus({ components: { main: { switch: { switch: { value: 'on' } } } } });
+  assert.equal(await pending, false);
+  assert.equal(h.isOnline(), false);
+});

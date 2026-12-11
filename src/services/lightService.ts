@@ -12,7 +12,15 @@ interface BrightnessTarget {
   confirmed: boolean;
 }
 
+interface ColorBatch {
+  hue?: number;
+  saturation?: number;
+  timer: NodeJS.Timeout;
+  waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
+}
+
 const BRIGHTNESS_CONFIRMATION_MS = 2000;
+const COLOR_BATCH_MS = 125;
 
 export class LightService extends BaseService {
 
@@ -28,6 +36,8 @@ export class LightService extends BaseService {
   private powerRevision = 0;
   private offInProgress = false;
   private awaitingOff = false;
+  private colorBatch?: ColorBatch;
+  private colorWriteTail?: Promise<void>;
 
   // There is a device that can't handle sethue and setsaturation separately and requires both
   // args using setcolor.
@@ -108,6 +118,9 @@ export class LightService extends BaseService {
       this.pendingAdaptive = undefined;
     }
     try {
+      if (this.colorBatch || this.colorWriteTail) {
+        await this.flushColorBatch();
+      }
       await this.sendCommandOrFail('switch', value ? 'on' : 'off');
     } catch (error) {
       if (this.powerRevision === revision) {
@@ -236,6 +249,9 @@ export class LightService extends BaseService {
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
       throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
+    if (this.colorBatch || this.colorWriteTail) {
+      await this.flushColorBatch();
+    }
     const adaptive = this.adaptiveLighting && context?.controller === this.adaptiveLighting;
     this.syncColorFromTemperature(value);
     if (adaptive) {
@@ -348,14 +364,53 @@ export class LightService extends BaseService {
     await this.sendCommandOrFail('colorControl', 'setColor', [{ hue, saturation }]);
   }
 
+  private queueColor(change: { hue?: number; saturation?: number }): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (!this.colorBatch) {
+        const batch: ColorBatch = {
+          waiters: [], timer: setTimeout(() => void this.flushColorBatch(), COLOR_BATCH_MS),
+        };
+        this.colorBatch = batch;
+      }
+      Object.assign(this.colorBatch, change);
+      this.colorBatch.waiters.push({ resolve, reject });
+    });
+  }
+
+  private flushColorBatch(): Promise<void> {
+    const batch = this.colorBatch;
+    if (!batch) {
+      return this.colorWriteTail ?? Promise.resolve();
+    }
+    this.colorBatch = undefined;
+    clearTimeout(batch.timer);
+    const write = (this.colorWriteTail ?? Promise.resolve()).then(async () => {
+      const hue = batch.hue ?? this.currentColor.hue;
+      const saturation = batch.saturation ?? this.currentColor.saturation;
+      await this.setColor(hue, saturation);
+      this.currentColor = { hue, saturation };
+      this.setColorMode();
+    });
+    // A failed color write is reported to its callers, but must not block a
+    // later color, temperature or power command.
+    const settled = write.catch(() => undefined);
+    this.colorWriteTail = settled;
+    void settled.then(() => {
+      if (this.colorWriteTail === settled) {
+        this.colorWriteTail = undefined;
+      }
+    });
+    void write.then(() => batch.waiters.forEach(waiter => waiter.resolve()),
+      error => batch.waiters.forEach(waiter => waiter.reject(error)));
+    return settled;
+  }
+
   async setHue(value: CharacteristicValue): Promise<void> {
     const huePct = Math.round((value as number / 360) * 100);
-    const saturation = this.currentColor.saturation;
     if (this.requireSetColor) {
-      await this.setColor(huePct, saturation);
-    } else {
-      await this.sendCommandOrFail('colorControl', 'setHue', [huePct]);
+      return this.queueColor({ hue: huePct });
     }
+    await this.sendCommandOrFail('colorControl', 'setHue', [huePct]);
     this.currentColor.hue = huePct;
     this.setColorMode();
   }
@@ -369,10 +424,9 @@ export class LightService extends BaseService {
   async setSaturation(value: CharacteristicValue): Promise<void> {
     const saturation = value as number;
     if (this.requireSetColor) {
-      await this.setColor(this.currentColor.hue, saturation);
-    } else {
-      await this.sendCommandOrFail('colorControl', 'setSaturation', [saturation]);
+      return this.queueColor({ saturation });
     }
+    await this.sendCommandOrFail('colorControl', 'setSaturation', [saturation]);
     this.currentColor.saturation = saturation;
     this.setColorMode();
   }

@@ -50,6 +50,13 @@
         "type": "boolean",
         "default": false
       },
+      "RefreshDeviceMetadataOnStart": {
+        "title": "Refresh Device Metadata at Startup",
+        "description": "Refresh cached SmartThings device profiles once at startup, for example after changing an Edge driver. Cached profiles remain available if the cloud request fails.",
+        "type": "boolean",
+        "required": false,
+        "default": false
+      },
       "SetColorDevices": {
         "title": "Lights Requiring Combined Color Commands",
         "description": "Device names or IDs for lights that accept setColor but not separate hue and saturation commands.",

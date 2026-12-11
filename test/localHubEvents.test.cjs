@@ -132,10 +132,15 @@ async function fixture(t, mode = 'normal') {
   const credentials = { hubId, hubHost: '127.0.0.1', hubPort: server.address().port,
     access_token: jwt('first'), public_certificate: mode === 'wrong-cert' ? await fs.readFile(wrong.pem, 'utf8') : pem };
   await fs.writeFile(tokenFile, JSON.stringify(credentials), { mode: 0o600 });
-  const observed = { connected: 0, disconnected: 0, events: [], errors: [] };
+  const observed = { connected: 0, disconnected: 0, disconnectReasons: [], events: [], health: [], joins: [], errors: [], info: [], debug: [] };
   const client = new LocalHubEvents({ tokenFile, subscriptionFile, locationIds: [location],
-    onConnected: () => { observed.connected++; }, onDisconnected: () => { observed.disconnected++; },
-    onDeviceEvent: event => { observed.events.push(event); }, onError: code => { observed.errors.push(code); } });
+    onConnected: () => { observed.connected++; }, onDisconnected: expected => {
+      observed.disconnected++; observed.disconnectReasons.push(expected);
+    },
+    onDeviceEvent: event => { observed.events.push(event); },
+    onDeviceHealthEvent: event => { observed.health.push(event); }, onDeviceJoinEvent: event => { observed.joins.push(event); },
+    onError: code => { observed.errors.push(code); },
+    onInfo: message => { observed.info.push(message); }, onDebug: message => { observed.debug.push(message); } });
   t.after(async () => { await client.stop(); await new Promise(resolve => server.close(resolve)); await fs.rm(dir, { recursive: true, force: true }); });
   return { hub, client, observed, tokenFile, subscriptionFile, credentials };
 }
@@ -197,6 +202,7 @@ test('creates once, streams typed events, reloads token and reuses owned subscri
   await fs.writeFile(f.tokenFile, JSON.stringify(f.credentials), { mode: 0o600 });
   f.client.reconnect();
   await until(() => f.observed.events.length === 2, 'reconnected event');
+  assert.deepEqual(f.observed.disconnectReasons, [true]);
   assert.equal(f.hub.posts, 1);
   assert.equal(f.hub.lookups, 1);
   assert.ok(f.hub.tokens.includes(`Bearer ${f.credentials.access_token}`));
@@ -210,6 +216,27 @@ test('creates once, streams typed events, reloads token and reuses owned subscri
   assert.equal(f.hub.deletes, 1);
   assert.equal(f.hub.subscriptions.size, 0);
   await assert.rejects(fs.access(f.subscriptionFile), { code: 'ENOENT' });
+});
+
+test('routes health and join events only when their envelope, location and payload are valid', async t => {
+  const f = await fixture(t);
+  f.client.start();
+  await until(() => f.observed.events.length === 1, 'connected stream');
+  const health = { eventType: 'DEVICE_HEALTH_EVENT', eventTime: 1794257708706,
+    deviceHealthEvent: { deviceId: device, locationId: location, eventId: 'health-id', status: 'OFFLINE', reason: 'NONE' } };
+  const join = { eventType: 'DEVICE_JOIN_EVENT', eventTime: 1794257708707,
+    deviceJoinEvent: { deviceId: device, locationId: location, eventId: 'join-id', phase: 0 } };
+  const send = (type, payload) => f.hub.activeStream.write(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`);
+  send('DEVICE_HEALTH_EVENT', health);
+  send('DEVICE_JOIN_EVENT', join);
+  send('DEVICE_HEALTH_EVENT', { ...health, deviceHealthEvent: { ...health.deviceHealthEvent, status: 'UNKNOWN' } });
+  send('DEVICE_HEALTH_EVENT', { ...health, deviceHealthEvent: { ...health.deviceHealthEvent, locationId: 'other' } });
+  send('DEVICE_HEALTH_EVENT', { ...health, eventType: 'DEVICE_EVENT' });
+  send('DEVICE_JOIN_EVENT', { ...join, deviceJoinEvent: { ...join.deviceJoinEvent, deviceId: '' } });
+  await until(() => f.observed.health.length && f.observed.joins.length, 'health and join events');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.deepEqual(f.observed.health, [health]);
+  assert.deepEqual(f.observed.joins, [join]);
 });
 
 test('GET 404 recreates an old missing owned subscription', async t => {
@@ -239,6 +266,7 @@ test('a broken stream reconnects using the saved subscription', async t => {
   assert.equal(f.hub.posts, 1);
   assert.ok(f.hub.lookups >= 1);
   assert.ok(f.observed.disconnected >= 1);
+  assert.equal(f.observed.disconnectReasons[0], false);
 });
 
 test('creates a replacement at 3 hours 55 minutes while retaining the active stream', async t => {
@@ -260,6 +288,9 @@ test('creates a replacement at 3 hours 55 minutes while retaining the active str
   await until(() => f.observed.connected === 3, 'connection after rotation');
   assert.equal(f.hub.posts, 2);
   assert.equal(f.hub.deletes, 0);
+  assert.equal(f.observed.disconnectReasons.at(-1), true);
+  assert.deepEqual(f.observed.info, ['Subscription replaced before expiry (replacement 1 since startup).']);
+  assert.match(f.observed.debug[0], /Replacing the local event subscription before its observed expiry/);
   const updated = JSON.parse(await fs.readFile(f.subscriptionFile, 'utf8'));
   assert.notEqual(updated.subscriptionId, state.subscriptionId);
 });
@@ -747,14 +778,15 @@ test('existing archive records do not block replacement or create new archives',
       await fs.writeFile(path.join(directory, `previous-${crypto.randomUUID()}.json`), '{}', { mode: 0o600 });
     }
     const before = (await fs.readdir(directory)).filter(x => x.startsWith('previous-')).sort();
-    const info = [];
+    const info = [], debug = [];
     f.client.options.onInfo = message => info.push(message);
+    f.client.options.onDebug = message => debug.push(message);
     if (lookupStatus === 403) { await firstForbidden(f); ageForbidden(f); }
     assert.match(await f.client.subscriptionLocked({}, f.credentials), /^\/push\//);
     assert.equal(f.calls.filter(c => c.method === 'POST').length, 1);
     assert.deepEqual((await fs.readdir(directory)).filter(x => x.startsWith('previous-')).sort(), before);
-    assert.match(info[0], new RegExp(`unavailable \\(hub HTTP ${lookupStatus}\\); creating a replacement`));
-    assert.match(info[1], new RegExp(`created \\(hub HTTP ${lookupStatus}\\); successful replacements since plugin start: 1`));
+    assert.match(debug[0], new RegExp(`unavailable \\(hub HTTP ${lookupStatus}\\); creating a replacement`));
+    assert.deepEqual(info, [`Subscription replaced after hub HTTP ${lookupStatus} (replacement 1 since startup).`]);
   }
 });
 
@@ -767,6 +799,6 @@ test('replacement count in logs reflects successful replacements during the curr
   state.lastRotationAt = Date.now() - 120000;
   await fs.writeFile(f.subscriptionFile, JSON.stringify(state), { mode: 0o600 });
   await f.client.subscriptionLocked({}, f.credentials);
-  assert.match(info[1], /successful replacements since plugin start: 1/);
-  assert.match(info[3], /successful replacements since plugin start: 2/);
+  assert.match(info[0], /replacement 1 since startup/);
+  assert.match(info[1], /replacement 2 since startup/);
 });

@@ -119,6 +119,60 @@ test('successful token renewal reconnects local events and shutdown stops the ma
   assert.equal(clientCloses, 1);
 });
 
+test('routine subscription and token renewals each produce one normal log entry', t => {
+  const { platform, api, messages } = fixture({ LocalHubAutoRenew: true });
+  let callbacks, renewal;
+  t.mock.method(LocalHubEvents.prototype, 'start', function () { callbacks = this.options; });
+  platform.hubTokenManager = { start: callback => { renewal = callback; }, stop: () => {} };
+  platform.getOnlineDevices = () => new Promise(() => {});
+  platform.connectLocalEvents([{ deviceId: 'device', locationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }]);
+  callbacks.onConnected();
+  messages.length = 0;
+
+  callbacks.onDebug('Replacing the local event subscription before its observed expiry.');
+  callbacks.onInfo('Subscription replaced before expiry (replacement 1 since startup).');
+  callbacks.onDisconnected(true);
+  assert.equal(platform.localEventsConnected, false);
+  callbacks.onConnected();
+  assert.equal(platform.localEventsConnected, true);
+  assert.deepEqual(messages.filter(([level]) => level !== 'debug'), [
+    ['info', 'Local SmartThings SSE: Subscription replaced before expiry (replacement 1 since startup).'],
+  ]);
+
+  messages.length = 0;
+  platform.localEvents.reconnect = () => { callbacks.onDisconnected(true); callbacks.onConnected(); };
+  api.emit('didFinishLaunching');
+  renewal({ status: 'renewed', hubExpiresAt: '2026-11-09T12:01:04.000Z' });
+  assert.deepEqual(messages.filter(([level]) => level !== 'debug'), [
+    ['info', 'Local hub token renewed; expires 2026-11-09T12:01:04.000Z'],
+  ]);
+});
+
+test('unexpected disconnects and failures during a planned reconnect remain visible', t => {
+  const { platform, messages } = fixture();
+  let callbacks;
+  t.mock.method(LocalHubEvents.prototype, 'start', function () { callbacks = this.options; });
+  platform.connectLocalEvents([{ deviceId: 'device', locationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }]);
+  callbacks.onConnected();
+  messages.length = 0;
+
+  callbacks.onDisconnected(false);
+  callbacks.onConnected();
+  assert.deepEqual(messages.filter(([level]) => level !== 'debug'), [
+    ['warn', 'Local SmartThings SSE disconnected; waiting for reconnect'],
+    ['info', 'Local SmartThings SSE connected'],
+  ]);
+
+  messages.length = 0;
+  callbacks.onDisconnected(true);
+  callbacks.onError('StreamFailed');
+  callbacks.onConnected();
+  assert.deepEqual(messages.filter(([level]) => level !== 'debug'), [
+    ['warn', 'Local SmartThings SSE: StreamFailed'],
+    ['info', 'Local SmartThings SSE connected'],
+  ]);
+});
+
 test('local hub recovery reports the outage duration and requests a full state reconciliation', async () => {
   const { platform, messages } = fixture();
   const reconciliations = [];

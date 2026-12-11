@@ -208,7 +208,8 @@ export class MultiServiceAccessory {
   protected lastStatusResult = true;
   private statusListeners?: Set<() => void>;
   private eventRevision = 0;
-  private hasReceivedEvent = false;
+  private healthRevision = 0;
+  private lastHealthTime: number | undefined;
   private readonly eventAttributes = new Map<string, { revision: number; time?: number; receivedAt: number; value: any }>();
   private readonly eventIds = new Set<string>();
 
@@ -235,17 +236,11 @@ export class MultiServiceAccessory {
       .setCharacteristic(platform.Characteristic.Model, 'Default-Model')
       .setCharacteristic(platform.Characteristic.SerialNumber, 'Default-Serial');
 
-    // // Find out if we are online
-    this.platform.getDeviceData<{ state: string }>(this.id, 'health')
+    // A later event must win over this asynchronous initial health snapshot.
+    const healthRevision = this.healthRevision;
+    this.platform.getDeviceData<{ state: string; lastUpdatedDate?: string }>(this.id, 'health')
       .then(health => {
-        if (this.hasReceivedEvent) {
-          return;
-        }
-        if (health.state === 'ONLINE') {
-          this.online = true;
-        } else {
-          this.online = false;
-        }
+        this.applyHealthSnapshot(health, healthRevision);
       }).catch(error => {
         this.log.warn(`Could not get health for ${this.name}: ${error}`);
       });
@@ -315,6 +310,52 @@ export class MultiServiceAccessory {
   }
 
   public isOnline(): boolean {
+    return this.online;
+  }
+
+  private applyHealthSnapshot(health: { state: string; lastUpdatedDate?: string }, revision: number): void {
+    if (revision !== this.healthRevision || (health.state !== 'ONLINE' && health.state !== 'OFFLINE')) {
+      return;
+    }
+    const time = typeof health.lastUpdatedDate === 'string' ? Date.parse(health.lastUpdatedDate) : NaN;
+    if (Number.isFinite(time) && this.lastHealthTime !== undefined && time < this.lastHealthTime) {
+      return;
+    }
+    this.healthRevision++;
+    if (Number.isFinite(time)) {
+      this.lastHealthTime = time;
+    }
+    this.online = health.state === 'ONLINE';
+    if (this.online) {
+      this.failureCount = 0;
+    }
+    this.platform.updateMatterState?.(this);
+  }
+
+  public processHealthEvent(state: 'ONLINE' | 'OFFLINE', eventTime: number): boolean {
+    if ((state !== 'ONLINE' && state !== 'OFFLINE') || !Number.isFinite(eventTime) || Math.abs(eventTime) > 8640000000000000 ||
+      (this.lastHealthTime !== undefined && eventTime < this.lastHealthTime)) {
+      return false;
+    }
+    this.healthRevision++;
+    this.lastHealthTime = eventTime;
+    this.online = state === 'ONLINE';
+    if (this.online) {
+      this.failureCount = 0;
+    }
+    this.platform.updateMatterState?.(this);
+    return true;
+  }
+
+  /** Reconcile health after an SSE outage without replacing a newer event. */
+  public async refreshHealth(): Promise<boolean> {
+    const revision = this.healthRevision;
+    try {
+      const health = await this.platform.getDeviceData<{ state: string; lastUpdatedDate?: string }>(this.id, 'health');
+      this.applyHealthSnapshot(health, revision);
+    } catch (error) {
+      this.log.debug(`Could not recheck health for ${this.name}: ${error}`);
+    }
     return this.online;
   }
 
@@ -398,6 +439,7 @@ export class MultiServiceAccessory {
       if (this.failureCount >= 5) {
         this.log.error(`Exceeded allowed failures for ${this.name}.  Device is offline`);
         this.online = false;
+        this.platform.updateMatterState?.(this);
       }
       this.lastStatusResult = false;
       return false;
@@ -411,7 +453,7 @@ export class MultiServiceAccessory {
   }
 
   public hasRecentLocalEvent(componentId: string, capability: string, attribute: string): boolean {
-    if (!this.platform.hasLocalEventsFor(this.id)) {
+    if (!this.online || !this.platform.hasLocalEventsFor(this.id)) {
       return false;
     }
     const saved = this.eventAttributes.get(JSON.stringify([componentId, capability, attribute]));
@@ -453,16 +495,7 @@ export class MultiServiceAccessory {
     if (this.online) {
       return true;
     }
-    try {
-      const health = await this.platform.getDeviceData<{ state: string }>(this.id, 'health');
-      if (health.state === 'ONLINE') {
-        this.online = true;
-        this.failureCount = 0;
-      }
-    } catch (error) {
-      this.log.debug(`Could not recheck health for ${this.name}: ${error}`);
-    }
-    return this.online;
+    return this.refreshHealth();
   }
 
   async sendCommand(capability: string, command: string, args?: unknown[], componentId?: string): Promise<boolean> {
@@ -566,9 +599,15 @@ export class MultiServiceAccessory {
         this.eventIds.delete(this.eventIds.values().next().value!);
       }
     }
-    this.online = true;
-    this.failureCount = 0;
-    this.hasReceivedEvent = true;
+    // An older attribute event cannot undo a newer explicit offline event.
+    if (this.lastHealthTime === undefined || (eventTime !== undefined && eventTime > this.lastHealthTime)) {
+      this.healthRevision++;
+      this.online = true;
+      this.failureCount = 0;
+      if (eventTime !== undefined) {
+        this.lastHealthTime = eventTime;
+      }
+    }
     if (event.capability !== 'button') {
       const status = component.status as any;
       status[event.capability] ||= {};
@@ -608,11 +647,11 @@ export class MultiServiceAccessory {
 
   /** Fetch and publish current state after reconnect; stateless button presses are never replayed. */
   public async resyncState(): Promise<boolean> {
-    if (!await this.ensureOnline()) {
+    if (!await this.refreshHealth()) {
       return false;
     }
     this.forceNextStatusRefresh();
-    if (!await this.refreshStatus()) {
+    if (!await this.refreshStatus() || !this.online) {
       return false;
     }
     this.components.forEach(component => Object.entries(component.status).forEach(([capability, attributes]) => {
@@ -630,7 +669,7 @@ export class MultiServiceAccessory {
         }
       });
     }));
-    return true;
+    return this.online;
   }
 
 }
